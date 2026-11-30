@@ -1,3 +1,5 @@
+/* FIRST: Sentry patches http/Express as they load. See instrument.js. */
+const Sentry = require('./instrument');
 const express = require('express');
 const crypto = require('node:crypto');
 require('dotenv').config();
@@ -4583,6 +4585,10 @@ app.use((err, req, res, next) => {
         `[error] ${requestId} ${req.method} ${req.path} -> ${status}:`,
         err?.stack || err?.message || err,
     );
+    /* Server faults only: a 4xx is the caller's mistake (an oversized or
+       malformed body), not a bug to be told about. The request id is the join
+       between this Sentry issue, the log line above and the client's report. */
+    if (status >= 500) Sentry.captureException(err, { tags: { request_id: requestId } });
     res.status(status).json({
         error: { message: errorMessageFor(status), requestId },
     });
