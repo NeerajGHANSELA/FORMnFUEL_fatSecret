@@ -5,7 +5,9 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node --test limitWindows.test.js",
+    "test:zones": "TZ=UTC node --test limitWindows.test.js && TZ=America/Denver node --test limitWindows.test.js && TZ=Pacific/Kiritimati node --test limitWindows.test.js"
   },
   "dependencies": {
     "@sentry/node": "11.13.0",

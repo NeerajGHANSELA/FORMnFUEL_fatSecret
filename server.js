@@ -2,6 +2,7 @@
 const Sentry = require('./instrument');
 const express = require('express');
 const crypto = require('node:crypto');
+const { createZoneResolver, nextLocalMidnight, pinMonth, pickBinding } = require('./limitWindows');
 require('dotenv').config();
 
 const app = express();
@@ -193,45 +194,65 @@ const AI_BUCKETS = {
     workout_generate: 'workout_generate',
     diet_generate: 'diet_generate',
     /**
-     * ⚠️ THREE SWAP SURFACES, THREE BUCKETS, BECAUSE THEY NOW HAVE THREE
+     * ⚠️ THREE SWAP SURFACES, THREE BUCKETS, BECAUSE THEY HAVE THREE
      * DIFFERENT LIMITS. They were one label on one allowance; splitting them
-     * is what lets the mid-session swap be metered PER WORKOUT while the two
-     * that have no workout to be counted against stay per hour. The labels are
-     * also what `ai_usage.operation` records, so this buys per-surface cost
-     * reporting that the single label could not give.
+     * is what lets the mid-session swap carry a day-and-month allowance while
+     * the two review-screen surfaces stay per hour. The labels are also what
+     * `ai_usage.operation` records, so this buys per-surface cost reporting
+     * that the single label could not give.
+     *
+     * ⚠️ THE SESSION SWAP AND THE MEAL SWAP MAP TO THEIR *MONTHLY* BUCKET, and
+     * the daily one sits under it — see INNER_FOR_MONTHLY. `workout_swap` and
+     * `diet_swap` are still the names the client sees on every allowed swap.
+     * The monthly count reads `ai_usage` for EVERY label listed here against
+     * the same bucket, which is why these values must stay the one source of
+     * that list (see MONTHLY_ROW_LABELS).
      */
-    workout_exercise_swap: 'workout_swap',
+    workout_exercise_swap: 'workout_swap_monthly',
     /**
      * ⚠️ THE SAME BUCKET AS THE SWAP IT BACKS, AND THAT CLOSES A HOLE. This is
      * the FALLBACK route, taken when the main swap cannot price a replacement
      * — and it was in no bucket at all, so it resolved to `machinery` and its
-     * 120 an hour. A user whose swaps kept failing could spend well past ten
-     * against a workout through this door alone, which made the per-workout
-     * cap advisory rather than real.
+     * 120 an hour. A user whose swaps kept failing could spend well past the
+     * swap allowance through this door alone, which made that cap advisory
+     * rather than real.
      *
      * The same reasoning `nutrition` already records for analyze/estimate:
      * they are two halves of ONE act, and separate allowances let the pair
      * cost double what either admits to. The consequence is honest — a swap
-     * that falls back spends two of the ten — because what the limit bounds is
-     * calls we pay for, and a fallback is one of them.
+     * that falls back spends two of the day's ten and two `ai_usage` rows of
+     * the month's hundred — because what the limit bounds is calls we pay
+     * for, and a fallback is one of them.
      */
-    workout_exercise_swap_estimate: 'workout_swap',
+    workout_exercise_swap_estimate: 'workout_swap_monthly',
     workout_plan_swap: 'workout_plan_swap',
     workout_stuck_swap: 'workout_stuck_swap',
-    diet_meal_swap: 'diet_swap',
-    diet_meal_swap_named: 'diet_swap',
+    diet_meal_swap: 'diet_swap_monthly',
+    diet_meal_swap_named: 'diet_swap_monthly',
+    /**
+     * Cooking instructions for a meal.
+     *
+     * ⚠️ IT WAS `machinery`: 120 an hour and no monthly count, on a call that
+     * browsing a week of meals drives directly rather than one bounded by an
+     * action already capped upstream. It now has its own hour ceiling and its
+     * own month — see AI_LIMITS.diet_prep_instructions_monthly.
+     */
+    diet_prep_instructions: 'diet_prep_instructions_monthly',
 };
 
 /**
- * Requests per hour, per user, per bucket.
+ * Requests per user, per bucket — per hour unless the bucket says otherwise
+ * (see the window note below).
  *
  * MACHINERY's floor is arithmetic, not taste: at these limits a user may
  * legitimately drive 5x9 + 5x2 + 15x1 + 15x1 = 85 machinery calls in an hour
  * without doing anything unusual. Set it below that and it silently becomes the
  * real limit — a user still inside their five generations gets one that dies
  * mid-repair, with no way to understand why. 120 leaves room for the paths no
- * bucket caps: prep instructions while browsing a week of meals, and tapping
- * through the manual swap sheet.
+ * bucket caps, such as tapping through the manual swap sheet. Prep
+ * instructions while browsing a week of meals were the other such path until
+ * they got an allowance of their own (see AI_BUCKETS.diet_prep_instructions),
+ * which only widened this slack.
  *
  * ⚠️ SWAPS WENT 5 -> 15, AND MACHINERY HAD TO MOVE WITH THEM. Five was set
  * against no particular workflow and turned out to be below the ordinary one:
@@ -251,15 +272,18 @@ const AI_BUCKETS = {
  * paragraph exists to prevent.
  */
 /**
- * ⚠️ TWO WINDOWS IN ONE TABLE. The swap and machinery buckets are PER HOUR and
- * counted in memory; the two generate buckets are PER CALENDAR MONTH and
- * counted out of `ai_usage`. `MONTHLY_BUCKETS` below is what says which is
- * which, and nothing else may infer it from the number.
+ * ⚠️ THREE WINDOWS IN ONE TABLE. Most buckets are PER HOUR and counted in
+ * memory; `DAY_BUCKETS` are PER LOCAL CALENDAR DAY, also in memory; and
+ * `MONTHLY_BUCKETS` are PER LOCAL CALENDAR MONTH, counted out of `ai_usage`.
+ * Those two sets are what say which is which, and nothing else may infer it
+ * from the number. "Local" is the zone the app sends in `X-Client-Timezone`,
+ * UTC when it sends none — see `limitWindows.js`.
  *
  * A month cannot live in `aiHits`: that Map dies with the container, and this
- * service is redeployed several times on a busy day. An hourly counter losing
- * its state costs a user one extra swap; a monthly one losing it means the cap
- * never existed.
+ * service is redeployed several times on a busy day. An hourly or daily
+ * counter losing its state costs a user one window's worth of extra swaps at
+ * most, still under the month; a monthly one losing it means the cap never
+ * existed.
  */
 /**
  * A limit, or an override from the environment.
@@ -302,9 +326,9 @@ const limitFrom = (bucket, fallback) =>
 /**
  * An exact boolean from the environment, or the SAFE side of the decision.
  *
- * ⚠️ THE RULE THIS ENCODES, AND IT IS WHY THE THREE THROWS IN THIS FILE ARE
+ * ⚠️ THE RULE THIS ENCODES, AND IT IS WHY THE BOOT CHECKS IN THIS FILE ARE
  * THROWS. Refuse to start when there is NO safe default: a monthly bucket with
- * no hourly ceiling is unbounded whichever way you guess, an allow-list that
+ * no inner ceiling is unbounded whichever way you guess, an allow-list that
  * silently shrank breaks a feature whichever way you guess, and a spend budget
  * below one reservation refuses every call whichever way you guess. Nothing
  * can be chosen, so nothing should start.
@@ -368,12 +392,12 @@ const REQUIRE_SUBSCRIPTION = envFlag('REQUIRE_SUBSCRIPTION', true);
 const USE_NATIVE_NLP = envFlag('USE_NATIVE_NLP', false);
 
 const AI_LIMITS = {
-    /** Per calendar month — see MONTHLY_BUCKETS. */
+    /** Per local calendar month — see MONTHLY_BUCKETS. */
     workout_generate: limitFrom('workout_generate', 3),
     diet_generate: limitFrom('diet_generate', 3),
 
     /**
-     * The HOURLY ceiling under each monthly bucket — see HOURLY_FOR_MONTHLY.
+     * The HOURLY ceiling under each generate bucket — see INNER_FOR_MONTHLY.
      *
      * ⚠️ THE MONTHLY BUCKETS HAD NO HOURLY LIMIT AT ALL, which is not what the
      * comments in `rateLimitAi` claimed. Every exit of its monthly block
@@ -382,11 +406,12 @@ const AI_LIMITS = {
      * the monthly count is even read — so one client-supplied string meant no
      * limit of any kind on the two most expensive calls in the service.
      *
-     * ⚠️ THEY ARE SEPARATE ENTRIES, NOT ONE REUSED THROUGH `scope`. `scope` is
-     * "the workout id for a per-workout bucket, and null everywhere else"; a
-     * bucket name threaded through it would make the parameter mean two
-     * unrelated things. Two entries also let the numbers move apart, and the
-     * two callers are not symmetric — see below.
+     * ⚠️ THEY ARE SEPARATE ENTRIES, NOT THE MONTHLY BUCKET COUNTED AGAIN
+     * UNDER ANOTHER KEY. `sendRateLimited` fills `limit` from
+     * `AI_LIMITS[bucket]`, so a refusal carries the right number only when the
+     * bucket that refused has a name and a number of its own. Two entries also
+     * let the numbers move apart, and the two callers are not symmetric — see
+     * below.
      *
      * ⚠️ SIX, AND THE SAME SIX ON BOTH, which is a choice rather than an
      * oversight. The hourly counter does NOT cluster retries and the monthly
@@ -402,11 +427,35 @@ const AI_LIMITS = {
     workout_generate_hourly: limitFrom('workout_generate_hourly', 6),
     diet_generate_hourly: limitFrom('diet_generate_hourly', 6),
     /**
-     * Per WORKOUT — see PER_WORKOUT_BUCKETS. Ten swaps against the workout you
-     * are actually doing, so Push, Pull and Legs each carry their own ten
-     * rather than sharing one hourly pool.
+     * Per LOCAL CALENDAR DAY — see DAY_BUCKETS — and the inner ceiling under
+     * `workout_swap_monthly`.
+     *
+     * ⚠️ IT WAS PER WORKOUT, KEYED ON A CLIENT-SUPPLIED `workoutId`, and that
+     * key was the hole: every distinct id minted a fresh ten, so the bound was
+     * whatever the client chose to send. The day is keyed on the user alone.
+     * The app still sends `workoutId`; it is accepted and ignored, so builds
+     * that send it keep working.
      */
     workout_swap: limitFrom('workout_swap', 10),
+    /**
+     * The month above each day-ceilinged swap bucket. Counted from `ai_usage`
+     * rows, so a fallback that writes two rows spends two — see
+     * AI_BUCKETS.workout_exercise_swap_estimate.
+     *
+     * ⚠️ SIZED SO A USER WHO SPENDS EVERY ALLOWANCE STAYS UNDER THE
+     * SUBSCRIPTION PRICE, which is the whole reason the swaps gained a month.
+     * Ten a day alone allowed 300 of each kind of swap a month; the day stays
+     * as the burst ceiling and the month is what bounds the bill.
+     */
+    workout_swap_monthly: limitFrom('workout_swap_monthly', 100),
+    diet_swap_monthly: limitFrom('diet_swap_monthly', 30),
+    /**
+     * Cooking instructions: 60 a local month, never more than 30 in an hour.
+     * The hour is the burst ceiling the month needs underneath it, exactly as
+     * the generate buckets have one — see INNER_FOR_MONTHLY.
+     */
+    diet_prep_instructions_monthly: limitFrom('diet_prep_instructions_monthly', 60),
+    diet_prep_instructions_hourly: limitFrom('diet_prep_instructions_hourly', 30),
     /** Per hour. */
     /**
      * The review screen, before a plan is saved.
@@ -421,6 +470,7 @@ const AI_LIMITS = {
     workout_plan_swap: limitFrom('workout_plan_swap', 5),
     /** The plateau / "stuck" suggestion path — same reasoning, its own 5. */
     workout_stuck_swap: limitFrom('workout_stuck_swap', 5),
+    /** Per local calendar day, under `diet_swap_monthly` — see DAY_BUCKETS. */
     diet_swap: limitFrom('diet_swap', 10),
     /**
      * ⚠️ THIS COUNTS REQUESTS TO `/api/ai/generate`, NOT GEMINI CALLS, and the
@@ -490,45 +540,175 @@ const AI_LIMITS = {
 };
 
 /**
- * The buckets counted per calendar month, out of `ai_usage`, rather than per
- * hour in memory.
+ * The buckets counted per LOCAL calendar month, out of `ai_usage`, rather than
+ * in memory. Each has an in-memory ceiling underneath it — see
+ * INNER_FOR_MONTHLY.
  */
-const MONTHLY_BUCKETS = new Set(['workout_generate', 'diet_generate']);
+const MONTHLY_BUCKETS = new Set([
+    'workout_generate',
+    'diet_generate',
+    'workout_swap_monthly',
+    'diet_swap_monthly',
+    'diet_prep_instructions_monthly',
+]);
 
 /**
- * Monthly bucket -> the hourly bucket that sits underneath it.
+ * The monthly buckets counted in CHARGED GENERATIONS — a retry cluster folded
+ * into one charge, see RETRY_CLUSTER_MS — rather than in plain rows.
  *
- * ⚠️ A MISSING ENTRY FAILS OPEN, so adding a third monthly bucket and
- * forgetting this line restores the old hole silently. The assertion at the
- * bottom of this block is what refuses to let that ship.
+ * ⚠️ THIS SET DECIDES THREE THINGS, AND THEY BELONG TOGETHER because each is
+ * about what a generation is:
+ *  - THE COUNT. `countChargedGenerations` clusters retries, because a failed
+ *    generation is retried within minutes and must not cost two of three.
+ *    Every other monthly bucket is `countMonthlyRows`, a plain row count: a
+ *    swap or a recipe that is asked for twice was two calls we paid for.
+ *  - `initiated: 'app'`. Only a generation can be one the app asked for (a
+ *    phase transition rebuild). Honouring that string on a swap would let one
+ *    client-supplied field skip the month and leave only the day — 300 swaps
+ *    a month where the allowance says 30.
+ *  - THE ALLOW HEADERS. A generation reports its MONTH on every allow, exactly
+ *    as it always has; the others report whichever of their two windows binds.
  */
-const HOURLY_FOR_MONTHLY = {
+const GENERATION_BUCKETS = new Set(['workout_generate', 'diet_generate']);
+
+/**
+ * Monthly bucket -> the in-memory bucket that sits underneath it, its burst
+ * ceiling.
+ *
+ * ⚠️ A MISSING ENTRY FAILS OPEN, so adding a monthly bucket and forgetting
+ * this line restores the old hole silently. The assertions at the bottom of
+ * this block are what refuse to let that ship.
+ *
+ * ⚠️ THE INNER BUCKET'S WINDOW IS ITS OWN — `windowOf`, an hour unless it is
+ * in DAY_BUCKETS — never this map's. This was `HOURLY_FOR_MONTHLY` while every
+ * inner bucket was an hour, and the helper that enforced it hardcoded
+ * `'hour'`; with a swap's DAY underneath its month, that would have refused
+ * with `window: 'hour'` beside a daily limit and an hour's Retry-After.
+ */
+const INNER_FOR_MONTHLY = {
     workout_generate: 'workout_generate_hourly',
     diet_generate: 'diet_generate_hourly',
+    workout_swap_monthly: 'workout_swap',
+    diet_swap_monthly: 'diet_swap',
+    diet_prep_instructions_monthly: 'diet_prep_instructions_hourly',
 };
 
-for (const b of MONTHLY_BUCKETS) {
-    if (!HOURLY_FOR_MONTHLY[b] || AI_LIMITS[HOURLY_FOR_MONTHLY[b]] === undefined) {
-        throw new Error(`[ratelimit] monthly bucket '${b}' has no hourly ceiling — add it to HOURLY_FOR_MONTHLY and AI_LIMITS`);
-    }
-}
+/**
+ * Buckets whose in-memory window is the user's LOCAL CALENDAR DAY rather than
+ * a rolling hour.
+ *
+ * ⚠️ A CALENDAR DAY, NOT A ROLLING 24 HOURS, because the app tells the user
+ * "today" and "after midnight", and a window that ends at 3:40pm tomorrow
+ * makes both false. The window ends at the first instant of the next local
+ * date — `nextLocalMidnight`, which is correct on DST nights and in zones
+ * where midnight itself is skipped.
+ *
+ * ⚠️ THE ZONE IS THE USER'S PINNED MONTH ZONE (`monthPins`), NOT THE
+ * REQUEST'S HEADER. Both day buckets sit under a monthly bucket, and the
+ * monthly branch pins the month before any exit, so `allowUnderInnerCeiling`
+ * opens the day in `month.zone`. `resetAt` is computed once, when the window
+ * opens, and stored on the entry.
+ *
+ * ⚠️ WHY NOT THE HEADER: it let a lying client pick, each time it opened a
+ * window, a named zone whose midnight was a minute away — every whole UTC
+ * hour is midnight somewhere (`Etc/GMT±N`), so the "ten a day" became about
+ * ten an HOUR. That mattered most in a Supabase outage, when the month read
+ * fails open and this day is the only per-bucket bound a swap has. Pinned,
+ * the window always ends at the same zone's midnight, so it is ten per local
+ * day of that zone, full stop. Offset zones (`+0424`) are refused as well —
+ * see ZONE_CHARSET in limitWindows.js.
+ *
+ * ⚠️ THE COST IS A TRAVELLER'S "TODAY". Someone who flies mid-month keeps
+ * their first zone's midnight for days as well as for the month, until the
+ * month ends — hours off, never a lost allowance. And a redeploy clears the
+ * pin, so the first request after one re-pins on whatever zone it claims:
+ * at most one early reset per restart.
+ *
+ * ⚠️ KEYED ON THE USER ALONE. The session swap was keyed on a client-supplied
+ * workout id, which let any client mint a fresh allowance per id. See
+ * AI_LIMITS.workout_swap.
+ */
+const DAY_BUCKETS = new Set(['workout_swap', 'diet_swap']);
+
+/** The window an in-memory bucket counts over. Monthly buckets never get here. */
+const windowOf = (bucket) => (DAY_BUCKETS.has(bucket) ? 'day' : 'hour');
 
 /**
- * Buckets counted PER WORKOUT rather than per user — the key gains the workout
- * id, so each workout carries its own allowance.
+ * `X-Client-Timezone` -> a zone the boundaries can be computed in, `'UTC'`
+ * when the header is missing or unusable (logged once per distinct bad value).
  *
- * ⚠️ THE WINDOW IS A DAY, NOT A SESSION, and that is a deliberate
- * approximation. "Ten swaps per workout" means ten while you are doing it; a
- * session does not span midnight, so a daily window is indistinguishable from
- * per-session in practice and needs no session id threaded through the client.
- * The cost of the approximation is that two sessions of the same workout on one
- * day share an allowance, which is not a thing anyone does.
- *
- * ⚠️ AND IT FALLS BACK TO THE PER-USER KEY WHEN NO WORKOUT ID ARRIVES. An
- * unkeyed per-workout bucket would be an uncounted free pass, which is the one
- * outcome a limiter may never produce.
+ * ⚠️ THE ZONE ONLY PICKS WHERE A DAY OR MONTH STARTS AND ENDS. It never sizes
+ * an allowance and never touches the spend budget — see `utcMonthWindow`.
+ * Every app build before the header existed sends none and gets the UTC
+ * boundaries it always had.
  */
-const PER_WORKOUT_BUCKETS = new Set(['workout_swap']);
+const resolveClientZone = createZoneResolver({ warn: (message) => console.warn(message) });
+
+/**
+ * Monthly bucket -> the name its `X-RateLimit-*` headers are published under,
+ * when that is not simply whichever of its windows binds.
+ *
+ * ⚠️ THE APP'S ALLOWANCE STORE KEYS ON `X-RateLimit-Bucket`, and its swap
+ * sheets read `workout_swap` and `diet_swap` — nothing else. Publishing a
+ * swap's remaining under `diet_swap_monthly` would leave the sheet showing a
+ * stale day figure. So a swap's headers always carry the day bucket's name,
+ * with the SMALLER of the two remainders: the number the user can actually
+ * still spend — 0 on any refusal, which is true whichever window refused.
+ * The 429 BODY is different: it always names the bucket that refused, because
+ * its `limit` is read from that name — see `sendRateLimited`.
+ */
+const PUBLISHED_AS = {
+    workout_swap_monthly: 'workout_swap',
+    diet_swap_monthly: 'diet_swap',
+};
+
+/**
+ * Monthly bucket -> every `ai_usage.operation` label its plain row count reads.
+ *
+ * ⚠️ DERIVED FROM AI_BUCKETS, NEVER TRANSCRIBED. A swap's fallback label
+ * (`workout_exercise_swap_estimate`) spends from the same allowance as the
+ * swap; a hand-written list that forgot it would count half the month, and the
+ * failure would be invisible — an allowance that is simply never reached.
+ */
+const MONTHLY_ROW_LABELS = Object.fromEntries(
+    [...MONTHLY_BUCKETS].map((b) => [b, Object.keys(AI_BUCKETS).filter((label) => AI_BUCKETS[label] === b)]),
+);
+
+for (const b of MONTHLY_BUCKETS) {
+    const inner = INNER_FOR_MONTHLY[b];
+    if (AI_LIMITS[b] === undefined) {
+        throw new Error(`[ratelimit] monthly bucket '${b}' has no entry in AI_LIMITS`);
+    }
+    if (!inner || AI_LIMITS[inner] === undefined) {
+        throw new Error(`[ratelimit] monthly bucket '${b}' has no inner ceiling — add it to INNER_FOR_MONTHLY and AI_LIMITS`);
+    }
+    /* The inner ceiling is the in-memory bound that holds when the month count
+       cannot be read. A monthly bucket there would be counted out of the same
+       table that just failed — no bound at all. */
+    if (MONTHLY_BUCKETS.has(inner)) {
+        throw new Error(`[ratelimit] monthly bucket '${b}' has inner ceiling '${inner}', which is itself monthly`);
+    }
+    if (!GENERATION_BUCKETS.has(b) && MONTHLY_ROW_LABELS[b].length === 0) {
+        throw new Error(`[ratelimit] monthly bucket '${b}' has no operation label in AI_BUCKETS, so its row count would always read zero`);
+    }
+}
+for (const b of GENERATION_BUCKETS) {
+    if (!MONTHLY_BUCKETS.has(b)) {
+        throw new Error(`[ratelimit] generation bucket '${b}' is not in MONTHLY_BUCKETS`);
+    }
+}
+for (const b of DAY_BUCKETS) {
+    if (AI_LIMITS[b] === undefined) {
+        throw new Error(`[ratelimit] day bucket '${b}' has no entry in AI_LIMITS`);
+    }
+}
+/* A published name that is not the inner bucket would put one bucket's
+   remainder under another's name in the client's store. */
+for (const [b, name] of Object.entries(PUBLISHED_AS)) {
+    if (!MONTHLY_BUCKETS.has(b) || INNER_FOR_MONTHLY[b] !== name) {
+        throw new Error(`[ratelimit] PUBLISHED_AS['${b}'] = '${name}' must be a monthly bucket published as its own inner ceiling`);
+    }
+}
 
 /**
  * Every `operation` label the client is allowed to send.
@@ -547,15 +727,17 @@ const PER_WORKOUT_BUCKETS = new Set(['workout_swap']);
  * Spreading the keys makes that unrepresentable.
  *
  * ⚠️ AND IT SPREADS `AI_BUCKETS`' KEYS, NEVER `MONTHLY_BUCKETS` OR
- * `PER_WORKOUT_BUCKETS`. Those two hold BUCKET names (`workout_swap`,
- * `diet_generate`), not operation labels, and spreading them would admit
+ * `DAY_BUCKETS`. Those hold BUCKET names (`workout_swap`, `diet_generate`),
+ * not operation labels, and spreading them would admit
  * strings no client sends — each resolving through `AI_BUCKETS` to `undefined`
  * and landing straight back in `machinery`, which is the hole this closes.
  *
- * The eight below are the labels that legitimately carry no bucket of their
- * own and are metered by `machinery`. Listing them turns that fall-through
- * from a silent default into a declaration: a new label is a 400 until
- * someone decides, here, which ration it spends. That is the intended cost of
+ * The seven below are the labels that legitimately carry no bucket of their
+ * own and are metered by `machinery`. (`diet_prep_instructions` was an
+ * eighth; it moved to AI_BUCKETS with an allowance of its own, so the total
+ * that EXPECTED_OPERATION_COUNT checks is unchanged.) Listing them turns that
+ * fall-through from a silent default into a declaration: a new label is a 400
+ * until someone decides, here, which ration it spends. That is the intended cost of
  * this check — a client label shipped ahead of its server line fails loudly
  * rather than quietly buying the cheapest allowance in the table.
  */
@@ -563,7 +745,6 @@ const MACHINERY_OPERATIONS = new Set([
     'diet_generate_repair_ingredients',
     'diet_generate_repair_day',
     'diet_generate_instructions',
-    'diet_prep_instructions',
     'diet_meal_swap_evaluate',
     'workout_exercise_match',
     'workout_manual_exercise_estimate',
@@ -580,7 +761,7 @@ const KNOWN_OPERATIONS = new Set([...Object.keys(AI_BUCKETS), ...MACHINERY_OPERA
  * `AI_LIMITS[bucket]` to `undefined`, which makes `takeAiToken`'s comparisons
  * meaningless rather than strict — a limiter that silently stops limiting,
  * which is the one outcome it may never produce. This is the same shape as the
- * `HOURLY_FOR_MONTHLY` check above and fails only on a real mistake.
+ * `INNER_FOR_MONTHLY` checks above and fails only on a real mistake.
  *
  * The second is a TRIPWIRE, not an invariant: the count is a literal, so
  * adding a seventeenth label legitimately means bumping it here. That is the
@@ -629,10 +810,13 @@ if (KNOWN_OPERATIONS.size !== EXPECTED_OPERATION_COUNT) {
 const RETRY_CLUSTER_MS = 20 * 60 * 1000;
 
 const HOUR_MS = 60 * 60 * 1000;
-const DAY_MS = 24 * HOUR_MS;
 
 /**
- * `${userId}:${bucket}` -> { count, resetAt }.
+ * `${userId}:${bucket}` -> { count, resetAt, zone }.
+ *
+ * `zone` is recorded only on a day bucket's entry, and only to say which zone
+ * fixed its `resetAt` — nothing reads it back to recompute anything. See
+ * DAY_BUCKETS for why the reset must not move once set.
  *
  * ⚠️ IN MEMORY, AND THAT IS A DELIBERATE STARTING POINT RATHER THAN AN
  * OVERSIGHT. A restart clears every counter, so a deploy hands everyone a fresh
@@ -643,6 +827,29 @@ const DAY_MS = 24 * HOUR_MS;
  * instance, because each would then keep its own third of the truth.
  */
 const aiHits = new Map();
+
+/**
+ * `userId` -> { zone, start, end } (ms): the local month every monthly count
+ * for this user reads, pinned to the zone of the first request that counted
+ * in it — see `pinMonth` in limitWindows.js for the hole this closes (a zone
+ * switch across a month boundary used to buy one full extra allowance).
+ *
+ * ⚠️ ONE PIN PER USER, NOT PER BUCKET. Every monthly bucket reads the same
+ * month, so a client cannot pin its swaps east and its generations west.
+ *
+ * ⚠️ IN MEMORY, LIKE `aiHits`, AND A REDEPLOY CLEARS IT. The first request
+ * after a restart re-pins on whatever zone it claims, so a restart that lands
+ * near a month boundary reopens that one boundary to the zone game — at most
+ * one extra allowance per such restart, still under the UTC spend budget.
+ */
+const monthPins = new Map();
+
+/** The user's pinned month, opening a pin on `zone` when none is current. */
+const userMonth = (userId, zone) => {
+    const pin = pinMonth(monthPins.get(userId) ?? null, Date.now(), zone);
+    monthPins.set(userId, pin);
+    return { zone: pin.zone, start: new Date(pin.start), end: new Date(pin.end) };
+};
 
 /**
  * Sweeps expired windows so the Map cannot grow forever.
@@ -657,18 +864,28 @@ setInterval(() => {
     for (const [key, hit] of aiHits) {
         if (hit.resetAt <= now) aiHits.delete(key);
     }
+    /* An expired pin is no pin: `pinMonth` replaces it on the next count. */
+    for (const [userId, pin] of monthPins) {
+        if (pin.end <= now) monthPins.delete(userId);
+    }
 }, HOUR_MS).unref();
 
 /**
  * Counts one request and reports whether it may proceed.
  *
- * The window is anchored on the FIRST request in it, not on the clock hour, so
- * every user's hour starts when they start. The known weakness is the boundary
+ * Returns `{ ok, remaining, retryAfterSec, resetAt }`, `resetAt` in epoch ms
+ * (null for an unknown bucket), so a day refusal can say WHEN as well as how
+ * long.
+ *
+ * An HOUR window is anchored on the FIRST request in it, not on the clock
+ * hour, so every user's hour starts when they start. A DAY window opens on the
+ * first request too but ends at the next local midnight in `zone` — see
+ * DAY_BUCKETS. The known weakness of the hour is the boundary
  * — five at 10:58 and five at 11:04 is ten in six minutes — which needs
  * deliberate timing, caps out at roughly double for one burst, and is what a
  * sliding window would fix if the logs ever show someone riding it.
  */
-const takeAiToken = (userId, bucket, scope = null, cost = 1) => {
+const takeAiToken = (userId, bucket, { cost = 1, zone = 'UTC' } = {}) => {
     const limit = AI_LIMITS[bucket];
     /**
      * An unknown bucket must never fail open into an uncounted free pass —
@@ -682,22 +899,26 @@ const takeAiToken = (userId, bucket, scope = null, cost = 1) => {
      * never fired in production — but it is a loaded footgun for exactly the
      * person trying to test a limit.
      */
-    if (limit === undefined) return { ok: true, remaining: Infinity, retryAfterSec: 0 };
-    /* Per-workout buckets run on a day; everything else on an hour. Read once
-       so the refusal below and the window set below cannot disagree. */
-    const windowMs = PER_WORKOUT_BUCKETS.has(bucket) ? DAY_MS : HOUR_MS;
+    if (limit === undefined) return { ok: true, remaining: Infinity, retryAfterSec: 0, resetAt: null };
+
+    const key = `${userId}:${bucket}`;
+    const now = Date.now();
+    const stored = aiHits.get(key);
+    /* An expired entry is no window at all; the sweep just has not reached it. */
+    const hit = stored && stored.resetAt > now ? stored : null;
+
+    /* Where a window opened NOW would end. Only called when none is open — an
+       open window's end is fixed (see DAY_BUCKETS). */
+    const freshResetAt = () => (windowOf(bucket) === 'day' ? nextLocalMidnight(now, zone) : now + HOUR_MS);
+    /* Rounded UP: a client that retries on the second the window expires
+       races it and gets a second refusal. */
+    const secondsUntil = (t) => Math.max(1, Math.ceil((t - now) / 1000));
 
     if (limit <= 0) {
         // A deliberate 0 blocks everything, for testing the refusal paths.
-        return { ok: false, remaining: 0, retryAfterSec: Math.ceil(windowMs / 1000) };
+        const resetAt = hit ? hit.resetAt : freshResetAt();
+        return { ok: false, remaining: 0, retryAfterSec: secondsUntil(resetAt), resetAt };
     }
-
-    /* `scope` is the workout id for a per-workout bucket, and null everywhere
-       else — see PER_WORKOUT_BUCKETS for why a missing one degrades to the
-       plain per-user key rather than to no key at all. */
-    const key = scope ? `${userId}:${bucket}:${scope}` : `${userId}:${bucket}`;
-    const now = Date.now();
-    const hit = aiHits.get(key);
 
     /**
      * ⚠️ ALL OR NOTHING, NEVER A PARTIAL TAKE. A request costing 60 against 40
@@ -713,12 +934,21 @@ const takeAiToken = (userId, bucket, scope = null, cost = 1) => {
      * counts ingredients rather than requests.
      */
     if (cost > limit) {
-        return { ok: false, remaining: Math.max(0, limit - (hit?.count ?? 0)), retryAfterSec: Math.ceil(windowMs / 1000) };
+        const resetAt = hit ? hit.resetAt : freshResetAt();
+        return {
+            ok: false,
+            remaining: Math.max(0, limit - (hit?.count ?? 0)),
+            retryAfterSec: secondsUntil(resetAt),
+            resetAt,
+        };
     }
 
-    if (!hit || hit.resetAt <= now) {
-        aiHits.set(key, { count: cost, resetAt: now + windowMs });
-        return { ok: true, remaining: limit - cost, retryAfterSec: 0 };
+    if (!hit) {
+        const resetAt = freshResetAt();
+        aiHits.set(key, windowOf(bucket) === 'day'
+            ? { count: cost, resetAt, zone }
+            : { count: cost, resetAt });
+        return { ok: true, remaining: limit - cost, retryAfterSec: 0, resetAt };
     }
 
     if (hit.count + cost > limit) {
@@ -728,33 +958,50 @@ const takeAiToken = (userId, bucket, scope = null, cost = 1) => {
                refuse while still holding headroom, and reporting 0 there would
                be a lie the client acts on. */
             remaining: Math.max(0, limit - hit.count),
-            // Rounded UP: a client that retries on the second the window
-            // expires races it and gets a second refusal.
-            retryAfterSec: Math.max(1, Math.ceil((hit.resetAt - now) / 1000)),
+            retryAfterSec: secondsUntil(hit.resetAt),
+            resetAt: hit.resetAt,
         };
     }
 
     hit.count += cost;
-    return { ok: true, remaining: limit - hit.count, retryAfterSec: 0 };
+    return { ok: true, remaining: limit - hit.count, retryAfterSec: 0, resetAt: hit.resetAt };
 };
 
 /**
- * The calendar month containing `now`, in UTC.
+ * The calendar month containing `now`, in UTC — FOR THE SPEND BUDGET ONLY.
  *
- * ⚠️ UTC, NOT THE USER'S ZONE, and the consequence is worth stating: someone in
- * Toronto sees their allowance roll over at 8pm on the last day of the month,
- * not at midnight. The server has no reliable zone for the account — the phone
- * could send one, and a value that decides an allowance is a value worth lying
- * about. One predictable instant for everybody beats a per-user boundary the
- * user can move.
+ * ⚠️ TWO KINDS OF MONTH LIVE IN THIS FILE, AND WHICH IS WHICH IS DELIBERATE.
+ *
+ * The allowances a user can SEE — generations, swaps, cooking instructions,
+ * and the swaps' day — run on the user's LOCAL calendar, from the zone the app
+ * sends in `X-Client-Timezone` (`localMonthWindow`, `nextLocalMidnight` in
+ * limitWindows.js). The generation month used to be this UTC one, so the
+ * app's "this month" rolled over at 8pm in Toronto. A zone is worth lying
+ * about, so the local month is PINNED per user (`monthPins`): the zone of the
+ * first request that counts in a month fixes that month's start and end, and
+ * a later header cannot move either. Unpinned — each count reading from the
+ * month start of whatever zone its own request claimed — switching from a
+ * far-east to a far-west zone across a boundary left a band of rows counted
+ * in neither month, one full extra allowance per boundary. (What a lie buys
+ * against the DAY window is stated at DAY_BUCKETS.)
+ *
+ * The monthly SPEND budget stays on THIS, the UTC month, because it is not
+ * re-read per request. Its accumulator is keyed by `monthKey` and RESEEDS when
+ * the key changes, and a reseed reads `ai_usage` — which lags the accumulator
+ * by up to USAGE_FLUSH_MS, and never sees in-flight reservations at all. A
+ * per-request zone would let a client alternate zones across a month boundary
+ * to force reseed after reseed, each one discarding the unflushed units and
+ * outstanding reservations: exactly the burst hole the accumulator exists to
+ * close. One predictable instant for everybody cannot be moved by a header.
  */
-const monthWindow = (now = new Date()) => ({
+const utcMonthWindow = (now = new Date()) => ({
     start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
     end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)),
 });
 
 /**
- * How many generations this user has been CHARGED for this calendar month.
+ * How many generations this user has been CHARGED in `month` — the user's
+ * pinned LOCAL calendar month, `{ start, end }` from `userMonth`.
  *
  * Reads `ai_usage` as the user, under RLS, exactly as `flushUsage` writes it —
  * the proxy already holds their JWT, so no service-role key has to exist here.
@@ -764,9 +1011,9 @@ const monthWindow = (now = new Date()) => ({
  * Returns null when the answer is genuinely unknown — a failed read, a missing
  * config — which the caller must not confuse with zero. See its use.
  */
-const countChargedGenerations = async (token, userId, operation) => {
+const countChargedGenerations = async (token, userId, operation, month) => {
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !token) return null;
-    const { start, end } = monthWindow();
+    const { start, end } = month;
 
     const url = `${SUPABASE_URL}/rest/v1/ai_usage`
         + `?select=created_at`
@@ -808,16 +1055,73 @@ const countChargedGenerations = async (token, userId, operation) => {
 };
 
 /**
+ * How many `ai_usage` rows this user has under any of `operations` in `month`
+ * — the user's pinned LOCAL calendar month, from `userMonth` — the count for
+ * every monthly bucket that is not a generation (see GENERATION_BUCKETS).
+ *
+ * ⚠️ A PLAIN ROW COUNT, WITH NO RETRY CLUSTERING, and that is the difference
+ * from `countChargedGenerations`, not an omission. Clustering exists because a
+ * generation that failed on the device is retried and must not cost twice;
+ * a swap or a recipe asked for twice was two answers we paid for, and the
+ * allowance is a bound on calls paid for.
+ *
+ * Reads as the user, under RLS, exactly as `countChargedGenerations` does and
+ * for the same reasons. Returns `{ used, resetAt }`, or null when the answer
+ * is genuinely unknown — which the caller must not confuse with zero.
+ *
+ * ⚠️ `used` IS CAPPED AT `limit`. The read asks for at most `limit` rows,
+ * because nothing past the limit changes the answer — at the limit the request
+ * is refused however far beyond it the table goes — and a fallback that writes
+ * two rows per swap means the table can legitimately hold more than the
+ * allowance. Never read `used` as a true total.
+ *
+ * ⚠️ IT LAGS BY UP TO USAGE_FLUSH_MS, and in-flight calls have no row at all,
+ * so a burst of concurrent requests all read the same count. The inner ceiling
+ * (`INNER_FOR_MONTHLY`) is what bounds that burst; the month is the durable
+ * bound, not the instantaneous one.
+ */
+const countMonthlyRows = async (token, userId, operations, limit, month) => {
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !token) return null;
+    if (!Array.isArray(operations) || operations.length === 0) return null;
+    const { start, end } = month;
+
+    const url = `${SUPABASE_URL}/rest/v1/ai_usage`
+        + `?select=created_at`
+        + `&user_id=eq.${encodeURIComponent(userId)}`
+        + `&operation=in.(${operations.map(encodeURIComponent).join(',')})`
+        + `&created_at=gte.${encodeURIComponent(start.toISOString())}`
+        + `&limit=${limit}`;
+
+    let rows;
+    try {
+        const r = await fetch(url, {
+            headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` },
+        });
+        if (!r.ok) {
+            console.warn(`[ratelimit] ai_usage row count returned ${r.status} for ${operations.join(',')}`);
+            return null;
+        }
+        rows = await r.json();
+    } catch (err) {
+        console.warn('[ratelimit] ai_usage row count failed:', err?.message || err);
+        return null;
+    }
+    if (!Array.isArray(rows)) return null;
+    return { used: rows.length, resetAt: end };
+};
+
+/**
  * THE PER-USER MONTHLY SPEND BUDGET, in cost units — the only control in this
- * file that bounds a MONTH rather than an hour or a single call.
+ * file that bounds a month's COST rather than a count of calls.
  *
  * ⚠️ WHY A THIRD CONTROL. The `operation` allow-list picks which burst bucket a
  * call spends from, and the part caps bound what one call can cost. Neither
- * bounds a month: `machinery` admits 120 calls an hour and the two monthly
- * buckets count GENERATIONS, not cost, so eight of the sixteen labels had no
- * monthly bound of any kind. This is what closes "cheap label, expensive
+ * bounds a month's cost: `machinery` admits 120 calls an hour, the monthly
+ * buckets count CALLS whatever each one costs, and nine of the sixteen labels
+ * have no monthly count at all. This is what closes "cheap label, expensive
  * prompt" — whatever the label claims, the month is bounded by what the calls
- * actually cost.
+ * actually cost. It runs on the UTC month, not the user's — see
+ * `utcMonthWindow` for why it must.
  *
  * ⚠️ ONE UNIT IS ONE OUTPUT TOKEN, AND PROMPT TOKENS ARE DIVIDED RATHER THAN
  * COUNTED. Gemini bills input at a fifth of output, so a budget on raw totals
@@ -832,20 +1136,69 @@ const countChargedGenerations = async (token, userId, operation) => {
  * this is the line to change, and it is deliberately not env-driven: a wrong
  * environment value would silently distort every budget decision with nothing
  * in the log to say so.
+ *
+ * ⚠️ IT IS THE FLASH FACT, AND FLASH IS THE UNIT. One unit is one FLASH output
+ * token ($7.50 per 1M). Every other model is priced relative to that — see
+ * `unitWeightsFor` — and anything unrecognised is priced as flash, the
+ * conservative side. `RESERVE_PER_ATTEMPT` uses this divisor directly because
+ * a reservation is made before anyone knows which model will answer.
  */
 const PROMPT_UNIT_DIVISOR = 5;
+
+/**
+ * flash-lite on the STANDARD rate card: $0.30 per 1M input, $2.50 per 1M
+ * output, thinking billed as output — expressed in flash output tokens.
+ * 0.30 / 7.50 = 0.04 of a unit per prompt token; 2.50 / 7.50 = 1/3 per output
+ * token.
+ *
+ * ⚠️ WEIGHTED BY THE MODEL THAT ANSWERED, NOT THE ONE ASKED FOR. `logUsage`
+ * receives the model each call actually ran on — after the fallback, if one
+ * happened — and `ai_usage.model` stores that same name. Pricing every row as
+ * flash overstated an ingredient `match` (flash-lite by default, and the
+ * highest-volume call in the service) three- to fivefold, and spent users'
+ * budgets on cost we never paid.
+ */
+const LITE_PROMPT_UNITS = 0.30 / 7.50;
+const LITE_OUTPUT_UNITS = 2.50 / 7.50;
+
+/**
+ * Units per prompt token and per output-or-thinking token for `model`.
+ *
+ * ⚠️ ONLY A NAME CONTAINING `flash-lite` IS CHEAP. A missing, null or unknown
+ * name — an old row, a model added to ALLOWED_MODELS without a line here —
+ * prices at full flash. Erring high costs a user some headroom; erring low
+ * lets real spend through uncounted.
+ *
+ * ⚠️ FLASH IS THE CEILING THIS CAN PRICE AT, which is conservative only while
+ * nothing pricier than gemini-3.8-flash can be called. A pro-class model added
+ * to ALLOWED_MODELS would be UNDER-priced here until it gets its own weights.
+ */
+const unitWeightsFor = (model) =>
+    (typeof model === 'string' && model.toLowerCase().includes('flash-lite')
+        ? { prompt: LITE_PROMPT_UNITS, output: LITE_OUTPUT_UNITS }
+        : { prompt: 1 / PROMPT_UNIT_DIVISOR, output: 1 });
 
 /**
  * ⚠️ NOT IN `AI_LIMITS`, DELIBERATELY, and this is the trap it avoids.
  * `sendRateLimited` fills the response's `limit` from `AI_LIMITS[bucket]`, and
  * the client turns that number into prose. Every other bucket's limit counts
  * REQUESTS; this one counts token-equivalents, so publishing it would put
- * "500000" in a sentence built to say how many plans someone built. Absent
+ * "700000" in a sentence built to say how many plans someone built. Absent
  * from the table, `limit` resolves to null and the client's copy says nothing
  * about the size — which is the honest answer, since no user can act on a
  * token figure. The budget is still logged on every refusal.
+ *
+ * ⚠️ 700,000 UNITS IS $5.25 at the flash output rate ($7.50 per 1M), and the
+ * figure holds whatever the mix of calls, because every unit is priced in
+ * flash output tokens — flash-lite calls included (`unitWeightsFor`). It is
+ * where enforcement stops a seeded user in a UTC month, not a hard ceiling on
+ * spend: an unseeded user fails open (see `reserveMonthlyUnits`). It was
+ * 500,000 ($3.75) until 2026-12-01. One attempt reserves RESERVE_PER_ATTEMPT
+ * (about 69,500 units at the default caps), so a fresh month admits about ten
+ * concurrent attempts before the reservations alone refuse the next — seven
+ * at the old figure.
  */
-const MONTHLY_UNIT_BUDGET = limitFrom('monthly_spend', 500000);
+const MONTHLY_UNIT_BUDGET = limitFrom('monthly_spend', 700000);
 
 /**
  * ⚠️ ONE EXPRESSION FOR EVERY UNTRUSTED NUMBER OUT OF `ai_usage`. RLS allows
@@ -866,10 +1219,11 @@ const MONTHLY_UNIT_BUDGET = limitFrom('monthly_spend', 500000);
  */
 const nonNegative = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
 
-const unitsFromTokens = (promptTokens, outputTokens, thinkingTokens) =>
-    nonNegative(promptTokens) / PROMPT_UNIT_DIVISOR
-    + nonNegative(outputTokens)
-    + nonNegative(thinkingTokens);
+const unitsFromTokens = (promptTokens, outputTokens, thinkingTokens, model) => {
+    const w = unitWeightsFor(model);
+    return nonNegative(promptTokens) * w.prompt
+        + (nonNegative(outputTokens) + nonNegative(thinkingTokens)) * w.output;
+};
 
 /**
  * userId -> { monthKey, units, seeded, seedPromise }
@@ -883,7 +1237,7 @@ const unitsFromTokens = (promptTokens, outputTokens, thinkingTokens) =>
  * call CANNOT bound a burst: `logUsage` buffers rows for up to USAGE_FLUSH_MS
  * (5s) or USAGE_FLUSH_ROWS (50), so concurrent calls all read a total that
  * predates every one of them. 120 concurrent requests would each see zero and
- * all pass, overshooting a 500k budget by more than an order of magnitude
+ * all pass, overshooting a 700k budget by more than an order of magnitude
  * before the first row landed. The accumulator is synchronous, so admissions
  * see each other.
  */
@@ -892,7 +1246,8 @@ const monthlyUnits = new Map();
 const monthKeyOf = (start) => start.toISOString().slice(0, 7);
 
 /**
- * This user's spend so far this calendar month, in units, from `ai_usage`.
+ * This user's spend so far this UTC calendar month, in units, from `ai_usage`,
+ * each row weighted by the model it ran on (`unitWeightsFor`).
  *
  * Reads as the user under RLS with their own JWT, exactly as
  * `countChargedGenerations` does and for the same reason: no service-role key
@@ -906,10 +1261,10 @@ const monthKeyOf = (start) => start.toISOString().slice(0, 7);
  */
 const readMonthlyUnits = async (token, userId) => {
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !token) return null;
-    const { start } = monthWindow();
+    const { start } = utcMonthWindow();
 
     const url = `${SUPABASE_URL}/rest/v1/ai_usage`
-        + `?select=prompt_tokens,output_tokens,thinking_tokens`
+        + `?select=prompt_tokens,output_tokens,thinking_tokens,model`
         + `&user_id=eq.${encodeURIComponent(userId)}`
         + `&created_at=gte.${encodeURIComponent(start.toISOString())}`;
 
@@ -925,7 +1280,7 @@ const readMonthlyUnits = async (token, userId) => {
         if (!Array.isArray(rows)) return null;
         let units = 0;
         for (const row of rows) {
-            units += unitsFromTokens(row?.prompt_tokens, row?.output_tokens, row?.thinking_tokens);
+            units += unitsFromTokens(row?.prompt_tokens, row?.output_tokens, row?.thinking_tokens, row?.model);
         }
         return units;
     } catch (err) {
@@ -954,7 +1309,7 @@ const readMonthlyUnits = async (token, userId) => {
  */
 const ensureMonthlyUnitsSeeded = (token, userId) => {
     if (!userId) return Promise.resolve(false);
-    const monthKey = monthKeyOf(monthWindow().start);
+    const monthKey = monthKeyOf(utcMonthWindow().start);
 
     let entry = monthlyUnits.get(userId);
     if (entry && entry.monthKey !== monthKey) {
@@ -987,7 +1342,7 @@ const ensureMonthlyUnitsSeeded = (token, userId) => {
 const seededEntry = (userId) => {
     const entry = monthlyUnits.get(userId);
     if (!entry || !entry.seeded) return null;
-    return entry.monthKey === monthKeyOf(monthWindow().start) ? entry : null;
+    return entry.monthKey === monthKeyOf(utcMonthWindow().start) ? entry : null;
 };
 
 /**
@@ -999,8 +1354,8 @@ const seededEntry = (userId) => {
  * before this runs, precisely so this function can stay synchronous.
  *
  * Returns `{ ok: true, token: null }` when the user is unseeded — fail open,
- * because the hourly ceilings still bound them and a Supabase outage must not
- * read as a quota.
+ * because the in-memory ceilings still bound them and a Supabase outage must
+ * not read as a quota.
  */
 const reserveMonthlyUnits = (userId) => {
     const entry = seededEntry(userId);
@@ -1060,13 +1415,13 @@ const settleMonthlyUnits = (userId, units) => {
 
 
 /**
- * The monthly-spend refusal. Mirrors `allowUnderHourlyCeiling`'s header
- * handling for the same reasons documented there: the headers name the bucket
+ * The monthly-spend refusal. Mirrors the hour refusal in
+ * `allowUnderInnerCeiling` for the same reasons documented there: the headers name the bucket
  * that actually refused, and `X-RateLimit-Reset` is dropped because a month
  * date on it would overwrite the client's stored per-bucket allowance.
  */
 const refuseMonthlySpend = (req, res, label, units) => {
-    const { end } = monthWindow();
+    const { end } = utcMonthWindow();
     const retryAfterSec = Math.max(1, Math.ceil((end.getTime() - Date.now()) / 1000));
     console.warn(
         `[ratelimit] ${req.userId} exhausted monthly_spend — `
@@ -1104,6 +1459,17 @@ const refuseMonthlySpend = (req, res, label, units) => {
  * date — the old body said neither and the app's refusal strings hardcode "in
  * the past hour" for every bucket, which a monthly cap would turn into "you
  * can build another in about 43200 minutes".
+ *
+ * `window` is `'hour'`, `'day'` (the user's local calendar day) or `'month'`
+ * (their local calendar month, or the UTC month for `monthly_spend`). A day or
+ * month refusal also carries `resetAt`, an ISO instant, through `extra`.
+ * Builds older than the day window know only hour, month and the retired
+ * `'workout'`; the app ships first so that every build this proxy talks to
+ * understands `'day'`.
+ *
+ * ⚠️ `bucket` IS ALWAYS THE BUCKET THAT REFUSED, because `limit` is read from
+ * it. A swap refused by its month says `diet_swap_monthly` and 30, never
+ * `diet_swap` and 10 — see `allowUnderInnerCeiling`.
  *
  * `limit` is here because the app has been reading `error.limit` since its
  * rate-limit copy was written and never once received it, falling back to its
@@ -1489,18 +1855,27 @@ const rateLimitFixed = (bucket, costOf) => async (req, res, next) => {
     }
 
     const cost = costOf ? costOf(req) : 1;
-    const { ok, remaining, retryAfterSec } = takeAiToken(req.userId, bucket, null, cost);
+    /* Every fixed bucket today is an hour; `windowOf` keeps the header true if
+       one ever becomes a day, and the zone is passed so that day would end at
+       the user's midnight. */
+    const window = windowOf(bucket);
+    const { ok, remaining, retryAfterSec } = takeAiToken(req.userId, bucket, {
+        cost, zone: resolveClientZone(req.get('X-Client-Timezone')),
+    });
     res.setHeader('X-RateLimit-Bucket', bucket);
-    res.setHeader('X-RateLimit-Window', 'hour');
+    res.setHeader('X-RateLimit-Window', window);
     res.setHeader('X-RateLimit-Remaining', String(remaining));
     if (ok) return next();
-    return sendRateLimited(req, res, { bucket, label: null, window: 'hour', retryAfterSec });
+    return sendRateLimited(req, res, { bucket, label: null, window, retryAfterSec });
 };
 
 const rateLimitAi = async (req, res, next) => {
     const label = typeof req.body?.operation === 'string' ? req.body.operation : null;
     const bucket = (label && AI_BUCKETS[label]) || 'machinery';
     const limit = AI_LIMITS[bucket];
+    /* Resolved once per request. It only ever picks where a day or a month
+       starts and ends — see `resolveClientZone`. */
+    const zone = resolveClientZone(req.get('X-Client-Timezone'));
 
     const refuse = (window, retryAfterSec, extra) =>
         sendRateLimited(req, res, { bucket, label, window, retryAfterSec, extra });
@@ -1514,11 +1889,11 @@ const rateLimitAi = async (req, res, next) => {
      * burst hole it exists to close — so the seed is awaited by the caller,
      * once per user-month, with the promise shared by concurrent first calls.
      *
-     * ⚠️ A LATER REFUSAL BRIEFLY HOLDS A RESERVATION. If the hourly or
+     * ⚠️ A LATER REFUSAL BRIEFLY HOLDS A RESERVATION. If the inner or
      * monthly bucket below refuses after this point, the reservation lives
      * until the response closes and is then given back. That is the safe
      * direction — a concurrent request sees slightly MORE spend than is real,
-     * never less — and the refusal itself still consumes no hourly token.
+     * never less — and the refusal itself still consumes no inner token.
      */
     const spendCaller = callerContext.getStore();
     await ensureMonthlyUnitsSeeded(spendCaller?.token, req.userId);
@@ -1527,40 +1902,94 @@ const rateLimitAi = async (req, res, next) => {
     if (spend.token) res.on('close', () => releaseMonthlyUnits(spend.token));
 
     /**
-     * The hourly ceiling under a monthly bucket. Every ALLOW path of the
-     * monthly block below goes through here instead of calling `next()`.
+     * The ceiling under a monthly bucket — INNER_FOR_MONTHLY: an hour under a
+     * generation or the recipe allowance, a local day under a swap. Every
+     * ALLOW path of the monthly block below goes through here instead of
+     * calling `next()`.
+     *
+     * `monthly` is `{ used, resetAt }` when the month was counted, and null
+     * when it was not (a failed read, a throw, or an app-initiated rebuild) —
+     * in which case only the inner window can be reported.
      *
      * ⚠️ IT DOES NOT USE `refuse`. That closure captures the MONTHLY bucket,
      * and `sendRateLimited` fills `limit` from `AI_LIMITS[bucket]` — so an
-     * hourly refusal routed through it would ship `window: 'hour'` beside
+     * inner refusal routed through it would ship `window: 'hour'` beside
      * `limit: 3`, the monthly allowance, and the client renders that as "You
      * have built 3 diet plans in the past hour. You can build another in about
-     * 40 minutes." Every number in that sentence is wrong. Naming the hourly
-     * bucket makes `limit` resolve to the hourly figure on its own, and the
-     * client falls to its generic line, which is the true one.
+     * 40 minutes." Every number in that sentence is wrong. Naming the inner
+     * bucket makes `limit` resolve to the inner figure on its own.
      *
-     * ⚠️ THE HEADERS NAME THE HOURLY BUCKET TOO, and that is protective rather
-     * than cosmetic: `captureAllowance` keys its store by `X-RateLimit-Bucket`,
-     * so an hourly number arriving under the monthly name would overwrite the
-     * "N plans left this month" the UI reads. Under its own name nothing reads
-     * it, and the monthly figure survives. `X-RateLimit-Reset` is dropped for
-     * the same reason — a month date on an hour refusal is simply false.
+     * ⚠️ AND ITS WINDOW IS THE INNER BUCKET'S OWN, from `windowOf`. This was
+     * `allowUnderHourlyCeiling` with `'hour'` written into it, which was true
+     * while every inner bucket was an hour. Under a swap's month the inner
+     * bucket is a DAY, and the hardcoded hour would have refused the eleventh
+     * swap of the day with "try again in an hour" and no `resetAt`.
+     *
+     * ⚠️ ON A REFUSAL THE HEADERS NAME THE INNER BUCKET TOO, and for a
+     * generation that is protective rather than cosmetic: `captureAllowance`
+     * keys its store by `X-RateLimit-Bucket`, so an hourly number arriving
+     * under the monthly name would overwrite the "N plans left this month" the
+     * UI reads. Under its own name nothing reads it, and the monthly figure
+     * survives. `X-RateLimit-Reset` is dropped for an hour — a month date on
+     * an hour refusal is simply false — and set to the midnight for a day. A
+     * swap's inner bucket IS its published name (PUBLISHED_AS), so its store
+     * reads 0, which is true.
+     *
+     * ⚠️ ON AN ALLOW, A GENERATION'S HEADERS ARE LEFT AS THE CALLER SET THEM —
+     * the month, exactly as before this was generalised. Everything else
+     * reports whichever window BINDS: the smaller of the inner remainder after
+     * this take and the month's remainder after this request, tie to the month
+     * (`pickBinding` says why). A swap publishes that under its day bucket's
+     * name; the recipe allowance under the binding bucket's own name.
      *
      * ⚠️ `label` IS KEPT AS THE ORIGINAL OPERATION so the warn line still says
      * which call was refused rather than naming the ceiling twice.
      */
-    const allowUnderHourlyCeiling = () => {
-        const hourlyBucket = HOURLY_FOR_MONTHLY[bucket];
-        const { ok, retryAfterSec } = takeAiToken(req.userId, hourlyBucket);
-        if (ok) return next();
+    /* The zone a DAY inner window opens in: the user's pinned month zone once
+       `userMonth` has run (see DAY_BUCKETS for why the request's own header
+       is not trusted for this), the request's header only if pinning threw. */
+    let innerZone = zone;
+    const allowUnderInnerCeiling = (monthly) => {
+        const innerBucket = INNER_FOR_MONTHLY[bucket];
+        const innerWindow = windowOf(innerBucket);
+        const inner = takeAiToken(req.userId, innerBucket, { zone: innerZone });
+        const published = PUBLISHED_AS[bucket];
 
-        res.removeHeader('X-RateLimit-Reset');
-        res.setHeader('X-RateLimit-Bucket', hourlyBucket);
-        res.setHeader('X-RateLimit-Window', 'hour');
-        res.setHeader('X-RateLimit-Remaining', '0');
-        return sendRateLimited(req, res, {
-            bucket: hourlyBucket, label, window: 'hour', retryAfterSec,
-        });
+        if (!inner.ok) {
+            const resetIso = innerWindow === 'day' ? new Date(inner.resetAt).toISOString() : null;
+            if (resetIso) res.setHeader('X-RateLimit-Reset', resetIso);
+            else res.removeHeader('X-RateLimit-Reset');
+            res.setHeader('X-RateLimit-Bucket', published ?? innerBucket);
+            res.setHeader('X-RateLimit-Window', innerWindow);
+            res.setHeader('X-RateLimit-Remaining', '0');
+            return sendRateLimited(req, res, {
+                bucket: innerBucket,
+                label,
+                window: innerWindow,
+                retryAfterSec: inner.retryAfterSec,
+                extra: resetIso ? { resetAt: resetIso } : undefined,
+            });
+        }
+
+        if (GENERATION_BUCKETS.has(bucket)) return next();
+
+        const binding = pickBinding(
+            { bucket: innerBucket, window: innerWindow, remaining: inner.remaining, resetAt: inner.resetAt },
+            monthly && {
+                bucket,
+                window: 'month',
+                /* After THIS request, which will add a row — the same moment
+                   the inner remainder describes, so the two compare. */
+                remaining: Math.max(0, limit - monthly.used - 1),
+                resetAt: monthly.resetAt.getTime(),
+            },
+        );
+        res.setHeader('X-RateLimit-Bucket', published ?? binding.bucket);
+        res.setHeader('X-RateLimit-Window', binding.window);
+        res.setHeader('X-RateLimit-Remaining', String(binding.remaining));
+        if (binding.window === 'hour') res.removeHeader('X-RateLimit-Reset');
+        else res.setHeader('X-RateLimit-Reset', new Date(binding.resetAt).toISOString());
+        return next();
     };
 
     /**
@@ -1571,6 +2000,24 @@ const rateLimitAi = async (req, res, next) => {
      * allow, and say so in the log.
      */
     if (MONTHLY_BUCKETS.has(bucket)) try {
+        const isGeneration = GENERATION_BUCKETS.has(bucket);
+
+        /* Pinned BEFORE any exit, the app-initiated rebuild's included: every
+           request that can write a monthly row must keep the pin current, or
+           the instants between pins stop being request-free — see `pinMonth`. */
+        const month = userMonth(req.userId, zone);
+        innerZone = month.zone;
+
+        /* The month's headers, under the name the client keys on — a swap's
+           day bucket (PUBLISHED_AS), otherwise the monthly bucket itself. On
+           an allow only a generation sets these; the rest are set by
+           `allowUnderInnerCeiling` from whichever window binds. */
+        const setMonthHeaders = (remaining) => {
+            res.setHeader('X-RateLimit-Bucket', PUBLISHED_AS[bucket] ?? bucket);
+            res.setHeader('X-RateLimit-Window', 'month');
+            if (remaining !== undefined) res.setHeader('X-RateLimit-Remaining', String(remaining));
+        };
+
         /**
          * ⚠️ A REBUILD THE APP ASKED FOR IS NOT THE USER SPENDING THEIR
          * ALLOWANCE. A diet phase transition regenerates the plan because the
@@ -1586,7 +2033,7 @@ const rateLimitAi = async (req, res, next) => {
          * `takeAiToken` is called after it, so for a monthly bucket it was
          * unreachable. The string bought no limit of any kind on the two most
          * expensive calls in the service. It is true now because
-         * `allowUnderHourlyCeiling` makes it true.
+         * `allowUnderInnerCeiling` makes it true.
          *
          * ⚠️ EXACTLY ONE CLIENT SITE SENDS IT, and it is narrower than this
          * comment used to claim. `DietSetupFlow.tsx` sends it on a phase
@@ -1595,95 +2042,101 @@ const rateLimitAi = async (req, res, next) => {
          * carrying it on `workout_generate` came from a stale build or from
          * someone poking at the API, which is the other reason the ceiling
          * belongs under this branch rather than beside it.
+         *
+         * ⚠️ GENERATIONS ONLY. The swaps and the recipe allowance are monthly
+         * buckets now too, and honouring the string there would let one field
+         * skip their month and leave only the inner ceiling — see
+         * GENERATION_BUCKETS. On those it is simply ignored.
          */
-        if (req.body?.initiated === 'app') {
-            res.setHeader('X-RateLimit-Bucket', bucket);
-            res.setHeader('X-RateLimit-Window', 'month');
-            return allowUnderHourlyCeiling();
+        if (isGeneration && req.body?.initiated === 'app') {
+            setMonthHeaders();
+            return allowUnderInnerCeiling(null);
         }
 
         /* A deliberate 0 refuses without a database round trip — and without
            it the read below would run only to be ignored. Matches takeAiToken's
-           own handling of 0 on the hourly side. */
+           own handling of 0 on the inner side. */
         if (limit <= 0) {
-            res.setHeader('X-RateLimit-Bucket', bucket);
-            res.setHeader('X-RateLimit-Window', 'month');
-            res.setHeader('X-RateLimit-Remaining', '0');
-            const { end } = monthWindow();
+            setMonthHeaders(0);
+            const { end } = month;
             return refuse('month', Math.max(1, Math.ceil((end.getTime() - Date.now()) / 1000)),
                 { resetAt: end.toISOString() });
         }
 
         const caller = callerContext.getStore();
-        const got = await countChargedGenerations(caller?.token, req.userId, label);
+        const got = isGeneration
+            ? await countChargedGenerations(caller?.token, req.userId, label, month)
+            : await countMonthlyRows(caller?.token, req.userId, MONTHLY_ROW_LABELS[bucket], limit, month);
 
         /**
          * ⚠️ A FAILED READ IS NOT ZERO, AND IT IS NOT THE LIMIT EITHER. It is
          * "cannot tell", and this fails OPEN on it — deliberately, and the same
          * way the in-memory counter already fails when a deploy clears it. The
-         * cost of being wrong in this direction is one extra generation; in the
-         * other it is a paying subscriber refused the thing they pay for
-         * because Supabase blipped.
+         * cost of being wrong in this direction is whatever the inner ceiling
+         * still admits for as long as the read keeps failing — an hour's
+         * generations or recipes, a day's swaps (and see DAY_BUCKETS for what
+         * a lying client gets from that day); in the other it is a paying
+         * subscriber refused the thing they pay for because Supabase blipped.
          *
          * ⚠️ "OPEN" IS NOT "UNBOUNDED" — AND NOW THAT IS TRUE. This sentence
          * was here before the hourly ceiling was, claiming a bound that the
-         * control flow made unreachable. `allowUnderHourlyCeiling` is what it
+         * control flow made unreachable. `allowUnderInnerCeiling` is what it
          * was always describing, and this is the path that needs it most: a
          * Supabase outage is exactly when the monthly count stops counting.
          */
         if (!got) {
             console.warn(`[ratelimit] ${req.userId} ${bucket}: month count unavailable, allowing`);
-            res.setHeader('X-RateLimit-Bucket', bucket);
-            res.setHeader('X-RateLimit-Window', 'month');
-            return allowUnderHourlyCeiling();
+            if (isGeneration) setMonthHeaders();
+            return allowUnderInnerCeiling(null);
         }
 
-        const remaining = Math.max(0, limit - got.charged);
-        res.setHeader('X-RateLimit-Bucket', bucket);
-        res.setHeader('X-RateLimit-Window', 'month');
-        res.setHeader('X-RateLimit-Remaining', String(remaining));
-        res.setHeader('X-RateLimit-Reset', got.resetAt.toISOString());
+        const used = isGeneration ? got.charged : got.used;
 
-        if (got.charged >= limit) {
+        if (used >= limit) {
+            setMonthHeaders(0);
+            res.setHeader('X-RateLimit-Reset', got.resetAt.toISOString());
             return refuse(
                 'month',
                 Math.max(1, Math.ceil((got.resetAt.getTime() - Date.now()) / 1000)),
                 { resetAt: got.resetAt.toISOString() },
             );
         }
-        return allowUnderHourlyCeiling();
+
+        if (isGeneration) {
+            setMonthHeaders(Math.max(0, limit - used));
+            res.setHeader('X-RateLimit-Reset', got.resetAt.toISOString());
+        }
+        return allowUnderInnerCeiling({ used, resetAt: got.resetAt });
     } catch (err) {
         /* Same reasoning as the unavailable-count path: a throw here is the
-           monthly counter going quiet, which is when the hourly one carries
+           monthly counter going quiet, which is when the inner one carries
            the whole load. Failing open past BOTH would be unbounded. */
         console.warn('[ratelimit] monthly check threw, allowing:', err?.message || err);
-        return allowUnderHourlyCeiling();
+        return allowUnderInnerCeiling(null);
     }
 
     /**
-     * ⚠️ CLIENT-SUPPLIED, AND BOUNDED THE SAME WAY `operation` IS. A patched
-     * client could rotate this to mint fresh allowances — but every swap it
-     * bought would still be a real Gemini call behind `requireSubscription`,
-     * and anyone willing to patch the binary would go after that instead. What
-     * it buys legitimately is the thing the hour could not express: Push, Pull
-     * and Legs each holding their own ten.
+     * Everything without a month: the review-screen swaps, machinery.
+     *
+     * ⚠️ `req.body.workoutId` IS NO LONGER READ, AND THAT IS THE FIX, NOT AN
+     * OVERSIGHT. It keyed the session swap per workout, and since the client
+     * chose it, every new id was a fresh allowance. The swap is now a monthly
+     * bucket with a day under it, keyed on the user alone; the app still sends
+     * the field and the parser still accepts it. The `'workout'` window it
+     * produced is gone with it.
      */
-    const workoutId = typeof req.body?.workoutId === 'string' && req.body.workoutId
-        ? req.body.workoutId
-        : null;
-    const scope = PER_WORKOUT_BUCKETS.has(bucket) ? workoutId : null;
-    const windowName = PER_WORKOUT_BUCKETS.has(bucket) && scope ? 'workout' : 'hour';
-
-    const { ok, remaining, retryAfterSec } = takeAiToken(req.userId, bucket, scope);
+    const window = windowOf(bucket);
+    const { ok, remaining, retryAfterSec, resetAt } = takeAiToken(req.userId, bucket, { zone });
 
     // Sent on every response, not only refusals: a client that can see its own
     // headroom can back off before it is told to.
     res.setHeader('X-RateLimit-Bucket', bucket);
-    res.setHeader('X-RateLimit-Window', windowName);
+    res.setHeader('X-RateLimit-Window', window);
     res.setHeader('X-RateLimit-Remaining', String(remaining));
 
     if (ok) return next();
-    return refuse(windowName, retryAfterSec);
+    return refuse(window, retryAfterSec,
+        window === 'day' && resetAt ? { resetAt: new Date(resetAt).toISOString() } : undefined);
 };
 
 /**
@@ -1757,7 +2210,7 @@ const entitlementTtlFor = (ok) => (ok ? ENTITLEMENT_TTL_MS : ENTITLEMENT_NEGATIV
  * paragraph calls "a free afternoon" at an hour. During a Supabase outage the
  * monthly spend budget does NOT bound that window either: its seed reads
  * `ai_usage` from the same database, fails, and fails open by design. So the
- * only live bound on a stale-true user is the in-memory hourly buckets: 120
+ * only live bound on a stale-true user is the in-memory buckets: 120
  * machinery calls an hour at roughly $0.34 a maxed call, about $40 an hour.
  * One hour is ~$40 of worst-case exposure; a day would be ~$980.
  *
@@ -3025,7 +3478,7 @@ const logUsage = (op, modelName, data, elapsedMs) => {
      */
     settleMonthlyUnits(
         caller.userId,
-        unitsFromTokens(u.promptTokenCount, u.candidatesTokenCount, think),
+        unitsFromTokens(u.promptTokenCount, u.candidatesTokenCount, think, modelName),
     );
 
     usageBuffer.push({
@@ -3681,8 +4134,9 @@ app.get('/health', wrap(async (req, res) => {
    error handler. Wrapping it would add a layer that never fires.
 
    ⚠️ IT SITS AFTER BOTH GUARDS AND BEFORE BOTH CHECKS. `validateAiRequest`
-   and `rateLimitAi` both need `req.body` — operation, contents, initiated,
-   workoutId — so the parser has to precede them; nothing above it does, since
+   and `rateLimitAi` both need `req.body` — operation, contents, initiated —
+   so the parser has to precede them (`workoutId` is still sent and no longer
+   read; see the end of `rateLimitAi`); nothing above it does, since
    H1. The order of the two after it is H3's: shape first, then ration. */
 app.post('/api/ai/generate', wrap(requireUser), wrap(requireSubscription), express.json({ limit: GENERATE_BODY_LIMIT_BYTES }), validateAiRequest, wrap(rateLimitAi), wrap(async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY;

@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 .env
 
 # Security review working notes. They enumerate live findings against this
