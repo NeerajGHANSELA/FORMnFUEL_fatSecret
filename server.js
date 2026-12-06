@@ -382,6 +382,16 @@ const envFlag = (varName, safeDefault) => {
 const REQUIRE_SUBSCRIPTION = envFlag('REQUIRE_SUBSCRIPTION', true);
 
 /**
+ * Refuse Gemini-backed routes until the user has agreed to their data going to
+ * Google's Gemini (`profiles.ai_consent_at`, see requireAiConsent).
+ *
+ * ⚠️ DEFAULTS ON. Set REQUIRE_AI_CONSENT=false only to bridge a rollout: an app
+ * build without the consent tick sends no consent, and every AI call from it
+ * would be refused.
+ */
+const REQUIRE_AI_CONSENT = envFlag('REQUIRE_AI_CONSENT', true);
+
+/**
  * The $250/mo FatSecret NLP add-on.
  *
  * ⚠️ ITS SAFE SIDE IS THE OPPOSITE OF THE PAYWALL'S, which is why `envFlag`
@@ -2571,6 +2581,81 @@ const requireSubscription = async (req, res, next) => {
 };
 
 /**
+ * Has this user agreed to their data going to Google's Gemini?
+ *
+ * Apple App Review 5.1.2(i): personal data may be shared with a third-party AI
+ * only with explicit permission. The app asks (the quiz screening tick, or
+ * AiConsentSheet) and stores the answer on `profiles.ai_consent_at`; this makes
+ * the answer binding for every client, including builds that never ask.
+ *
+ * ⚠️ READ AS THE USER (their token, RLS), NOT THE SERVICE ROLE, the same way
+ * `isEntitled` reads `subscriptions`: the proxy holds no key that could read
+ * someone else's row by mistake.
+ *
+ * ⚠️ ONLY A YES IS CACHED, AND ONLY BRIEFLY. A withdrawal must stop the next
+ * calls within the TTL, and a fresh "I agree" must work on the very next tap —
+ * so a no is never cached at all.
+ *
+ * ⚠️ UNKNOWN IS 503, NEVER 403 (the isEntitled rule): a failed read is not a
+ * withdrawal, and telling an agreed user to agree again would be false.
+ */
+const AI_CONSENT_TTL_MS = 30_000;
+const aiConsentCache = new Map(); // userId -> agreedAt (ms)
+
+const hasAiConsent = async (userId, token) => {
+    const at = aiConsentCache.get(userId);
+    if (at && at > Date.now() - AI_CONSENT_TTL_MS) return { known: true, ok: true };
+
+    const scoped = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    // Promise.resolve: the builder is a thenable that re-runs per `.then` (see isEntitled).
+    const read = Promise.resolve(scoped
+        .from('profiles')
+        .select('ai_consent_at')
+        .eq('user_id', userId)
+        .maybeSingle());
+    const settled = await Promise.race([
+        read,
+        new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(ENTITLEMENT_TIMED_OUT), ENTITLEMENT_READ_BUDGET_MS);
+            if (timer.unref) timer.unref();
+        }),
+    ]);
+    if (settled === ENTITLEMENT_TIMED_OUT || !settled || settled.error) {
+        aiConsentCache.delete(userId);
+        return { known: false, ok: false };
+    }
+    const ok = !!settled.data?.ai_consent_at;
+    if (ok) aiConsentCache.set(userId, Date.now());
+    else aiConsentCache.delete(userId);
+    return { known: true, ok };
+};
+
+const requireAiConsent = async (req, res, next) => {
+    if (!REQUIRE_AI_CONSENT) return next();
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
+    if (!token) return res.status(401).json({ error: { message: 'Missing bearer token.' } });
+
+    const verdict = await hasAiConsent(req.userId, token);
+    if (verdict.known && verdict.ok) return next();
+    if (!verdict.known) {
+        console.warn(`[ai-consent] ${req.userId} could not verify ${req.path} — answering 503`);
+        return res.status(503).json({ error: { message: 'Could not verify AI consent.' } });
+    }
+    console.warn(`[ai-consent] ${req.userId} refused ${req.path}: no AI consent on the profile`);
+    return res.status(403).json({
+        error: {
+            // `code` so the app can ask again instead of showing a failure.
+            code: 'ai_consent_required',
+            message: 'AI features are off for this account. Turn them on in the app to continue.',
+        },
+    });
+};
+
+/**
  * Who is making the call, readable from anywhere beneath the request.
  *
  * ⚠️ `AsyncLocalStorage`, NOT A MODULE VARIABLE. `pickBestFoodMatchWithAI` and
@@ -4138,7 +4223,7 @@ app.get('/health', wrap(async (req, res) => {
    so the parser has to precede them (`workoutId` is still sent and no longer
    read; see the end of `rateLimitAi`); nothing above it does, since
    H1. The order of the two after it is H3's: shape first, then ration. */
-app.post('/api/ai/generate', wrap(requireUser), wrap(requireSubscription), express.json({ limit: GENERATE_BODY_LIMIT_BYTES }), validateAiRequest, wrap(rateLimitAi), wrap(async (req, res) => {
+app.post('/api/ai/generate', wrap(requireUser), wrap(requireSubscription), wrap(requireAiConsent), express.json({ limit: GENERATE_BODY_LIMIT_BYTES }), validateAiRequest, wrap(rateLimitAi), wrap(async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
         return res.status(500).json({ error: { message: 'GEMINI_API_KEY not configured on the proxy server.' } });
@@ -4457,7 +4542,7 @@ app.use(['/api/nutrition/analyze', '/api/nutrition/estimate'], (req, res, next) 
    limiter is sized for a meal and this parser permits a dictionary, which is
    H3 and is NOT fixed by this number. The cap that matters is on the array
    length, in the handler, and it is still missing. */
-app.post('/api/nutrition/analyze', wrap(requireUser), wrap(requireSubscription), express.json({ limit: '100kb' }), validateIngredients, wrap(rateLimitFixed('nutrition', ingredientCost)), wrap(async (req, res) => {
+app.post('/api/nutrition/analyze', wrap(requireUser), wrap(requireSubscription), wrap(requireAiConsent), express.json({ limit: '100kb' }), validateIngredients, wrap(rateLimitFixed('nutrition', ingredientCost)), wrap(async (req, res) => {
     /* Validated, capped, paired and costed by `validateIngredients` before the
        limiter ran — see it for why that order matters. */
     const { cleanIngredients, cleanFoodCores } = req.nutrition;
@@ -4864,7 +4949,7 @@ app.post('/api/nutrition/analyze', wrap(requireUser), wrap(requireSubscription),
 // has ALSO failed. Deliberately separate from /api/nutrition/analyze rather
 // than an automatic fallback inside it, so a real database match is always
 // preferred and this only fires for the genuinely unresolvable remainder.
-app.post('/api/nutrition/estimate', wrap(requireUser), wrap(requireSubscription), express.json({ limit: '100kb' }), validateIngredients, wrap(rateLimitFixed('nutrition', ingredientCost)), wrap(async (req, res) => {
+app.post('/api/nutrition/estimate', wrap(requireUser), wrap(requireSubscription), wrap(requireAiConsent), express.json({ limit: '100kb' }), validateIngredients, wrap(rateLimitFixed('nutrition', ingredientCost)), wrap(async (req, res) => {
     /* Validated, capped, paired and costed by `validateIngredients` before the
        limiter ran — see it for why that order matters. */
     const { paired } = req.nutrition;
